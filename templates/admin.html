@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Admin Console | Master Data & Approvals</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-slate-100 min-h-screen font-sans text-slate-800">
+    <!-- Unified Admin Navigation Bar -->
+    <nav class="bg-indigo-950 text-white shadow-md">
+        <div class="max-w-7xl mx-auto px-6 py-3 flex items-center justify-between">
+            <div class="flex items-center gap-3">
+                <div class="w-8 h-8 rounded-lg bg-indigo-600 flex items-center justify-center font-bold">AD</div>
+                <span class="font-bold text-lg">Resource Tracker</span>
+                <span class="px-2.5 py-0.5 text-[11px] font-bold uppercase bg-indigo-800 text-indigo-200 rounded-full border border-indigo-600">
+                    Admin Console
+                </span>
+            </div>
+
+            <!-- Profile Dropdown Menu -->
+            <div class="relative">
+                <button onclick="toggleProfileMenu()" class="flex items-center gap-2.5 bg-indigo-900 hover:bg-indigo-800 px-3 py-1.5 rounded-xl border border-indigo-700 transition">
+                    <div class="w-7 h-7 rounded-full bg-indigo-500 flex items-center justify-center text-xs font-bold uppercase">
+                        {{ session.get('full_name')[0] }}
+                    </div>
+                    <div class="text-left hidden sm:block">
+                        <div class="text-xs font-semibold text-white leading-tight">{{ session.get('full_name') }}</div>
+                        <div class="text-[10px] text-indigo-300 leading-tight">{{ session.get('job_title') }}</div>
+                    </div>
+                    <svg class="w-4 h-4 text-indigo-300" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/></svg>
+                </button>
+
+                <div id="profileDropdown" class="hidden absolute right-0 mt-2 w-64 bg-white rounded-xl shadow-xl border border-slate-200 py-2 text-slate-800 z-50">
+                    <div class="px-4 py-2.5 border-b border-slate-100">
+                        <div class="text-xs font-bold text-slate-900">{{ session.get('full_name') }}</div>
+                        <div class="text-[11px] text-slate-500">{{ session.get('email') }}</div>
+                    </div>
+                    <div class="py-1.5 border-b border-slate-100">
+                        <div class="px-4 py-1 text-[10px] font-bold uppercase text-slate-400">Workspace Mode</div>
+                        <a href="/switch-mode/user" class="block px-4 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50">
+                            Switch to Allocation Workspace
+                        </a>
+                    </div>
+                    <div class="py-1">
+                        <a href="/logout" class="block px-4 py-2 text-xs font-semibold text-red-600 hover:bg-red-50">
+                            Sign Out
+                        </a>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </nav>
+
+    <div class="max-w-7xl mx-auto px-6 py-8 space-y-8">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for category, message in messages %}
+                    <div class="p-4 rounded-xl text-sm font-medium border {{ 'bg-red-50 text-red-800 border-red-200' if category == 'error' else 'bg-emerald-50 text-emerald-800 border-emerald-200' }}">
+                        {{ message }}
+                    </div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        <!-- Pending Project Approval Notifications -->
+        {% if pending_projects %}
+            <div class="bg-amber-50 border-2 border-amber-300 rounded-2xl p-6 shadow-sm">
+                <div class="flex items-center gap-2 mb-3">
+                    <span class="px-2.5 py-0.5 text-xs font-bold bg-amber-500 text-white rounded-full">
+                        {{ pending_projects|length }} Action Required
+                    </span>
+                    <h2 class="text-lg font-bold text-amber-950">Pending Project Approval Requests</h2>
+                </div>
+                <div class="space-y-2.5">
+                    {% for req in pending_projects %}
+                        <div class="bg-white p-4 rounded-xl border border-amber-200 flex flex-wrap items-center justify-between gap-4">
+                            <div>
+                                <div class="font-bold text-slate-900 text-sm">{{ req.project_name }}</div>
+                                <div class="text-xs text-slate-600">
+                                    Project Manager: <strong>{{ req.project_manager }}</strong> &bull;
+                                    Requested by: <strong class="text-blue-700">{{ req.requested_by }}</strong>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <form method="POST" action="/admin/project/approve/{{ req.id }}">
+                                    <button type="submit" class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold rounded-lg transition">
+                                        Approve Project
+                                    </button>
+                                </form>
+                                <form method="POST" action="/admin/project/reject/{{ req.id }}">
+                                    <button type="submit" class="px-3 py-1.5 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 text-xs font-semibold rounded-lg transition">
+                                        Reject
+                                    </button>
+                                </form>
+                            </div>
+                        </div>
+                    {% endfor %}
+                </div>
+            </div>
+        {% endif %}
+
+        <!-- Section 1: Corporate Users & Roles (Single Source of Truth) -->
+        <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+            <h2 class="text-lg font-bold text-slate-900 mb-1">Corporate Users & Roles</h2>
+            <p class="text-xs text-slate-500 mb-4">
+                Create or update users. Users marked as <strong>Solution Architect</strong> automatically appear in the Allocation Board; users with a <strong>Project Manager</strong> title automatically populate Project Manager dropdowns.
+            </p>
+
+            <form method="POST" action="/admin/user/add" class="bg-slate-50 p-4 rounded-xl border border-slate-200 mb-6 space-y-3">
+                <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                    <input type="text" name="full_name" placeholder="Full Name (e.g. Kasun Silva)" required class="px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                    <input type="email" name="email" placeholder="Corporate Email (kasun@company.com)" required class="px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                    <div>
+                        <select id="add_job_title_select" name="job_title_select" onchange="toggleCustomTitle('add')" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                            {% for title in standard_titles %}
+                                <option value="{{ title }}">{{ title }}</option>
+                            {% endfor %}
+                            <option value="Other">Other (Enter Manually)...</option>
+                        </select>
+                        <input type="text" id="add_job_title_custom" name="job_title_custom" placeholder="Enter custom job title"
+                               class="hidden mt-2 w-full px-3 py-2 border border-blue-300 rounded-lg text-sm bg-white">
+                    </div>
+                    <input type="text" name="password" placeholder="Temporary Password" required class="px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                </div>
+
+                <!-- Dynamic SA Specialization input when Is Solution Architect is checked -->
+                <div id="add_sa_spec_box" class="hidden bg-blue-50/80 border border-blue-200 p-3 rounded-lg">
+                    <label class="block text-xs font-bold text-blue-900 uppercase mb-1">Solution Architect Specialization / Item</label>
+                    <input type="text" name="sa_specialization" placeholder="e.g. Solution Architect - PP, Solution Architect - Non SAP"
+                           class="w-full sm:w-1/2 px-3 py-1.5 border border-blue-300 rounded-lg text-sm bg-white">
+                </div>
+
+                <div class="flex flex-wrap items-center justify-between gap-4 pt-1">
+                    <div class="flex flex-wrap items-center gap-6 text-xs font-semibold text-slate-700">
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" name="is_admin" class="rounded text-indigo-600">
+                            <span>Grant Admin Privileges</span>
+                        </label>
+                        <label class="flex items-center gap-2 cursor-pointer">
+                            <input type="checkbox" id="add_is_sa" name="is_sa" onchange="toggleSASpec('add')" class="rounded text-blue-600">
+                            <span>Is a Solution Architect (Adds to SA Pool & Schedule View)</span>
+                        </label>
+                    </div>
+                    <button type="submit" class="bg-slate-900 hover:bg-slate-800 text-white font-semibold text-xs px-5 py-2.5 rounded-lg transition">
+                        + Create Corporate User
+                    </button>
+                </div>
+            </form>
+
+            <div class="overflow-x-auto">
+                <table class="w-full text-left border-collapse text-sm">
+                    <thead>
+                        <tr class="border-b border-slate-200 text-xs uppercase text-slate-500">
+                            <th class="py-2.5 px-3">Full Name</th>
+                            <th class="py-2.5 px-3">Corporate Email</th>
+                            <th class="py-2.5 px-3">Job Title / SA Specialization</th>
+                            <th class="py-2.5 px-3">Permissions</th>
+                            <th class="py-2.5 px-3 text-right">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-100">
+                        {% for u in users %}
+                            <tr class="hover:bg-slate-50/80">
+                                <td class="py-2.5 px-3 font-semibold text-slate-900">{{ u.full_name }}</td>
+                                <td class="py-2.5 px-3 text-slate-600">{{ u.email }}</td>
+                                <td class="py-2.5 px-3">
+                                    <div class="text-slate-800 font-medium">{{ u.job_title }}</div>
+                                    {% if u.is_sa and u.sa_specialization %}
+                                        <div class="text-[11px] text-blue-600 font-medium">Spec: {{ u.sa_specialization }}</div>
+                                    {% endif %}
+                                </td>
+                                <td class="py-2.5 px-3">
+                                    <div class="flex flex-wrap gap-1.5">
+                                        <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-slate-100 text-slate-700">User</span>
+                                        {% if u.is_admin %}
+                                            <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-100 text-indigo-800">Admin</span>
+                                        {% endif %}
+                                        {% if u.is_sa %}
+                                            <span class="px-2 py-0.5 text-[11px] font-semibold rounded bg-blue-100 text-blue-800">Architect</span>
+                                        {% endif %}
+                                    </div>
+                                </td>
+                                <td class="py-2.5 px-3 text-right">
+                                    <div class="inline-flex items-center gap-2">
+                                        <button type="button"
+                                                onclick="openUserEditModal('{{ u.id }}', '{{ u.full_name|e }}', '{{ u.email|e }}', '{{ u.job_title|e }}', '{{ u.sa_specialization|e }}', '{{ u.is_admin }}', '{{ u.is_sa }}')"
+                                                class="px-2.5 py-1 text-xs font-semibold bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded">
+                                            Edit
+                                        </button>
+                                        {% if u.id != session.get('user_id') %}
+                                            <form method="POST" action="/admin/user/delete/{{ u.id }}" onsubmit="return confirm('Delete user {{ u.full_name }}?');">
+                                                <button type="submit" class="px-2.5 py-1 text-xs font-semibold bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 rounded">
+                                                    Delete
+                                                </button>
+                                            </form>
+                                        {% endif %}
+                                    </div>
+                                </td>
+                            </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <div class="grid lg:grid-cols-2 gap-8">
+            <!-- Section 2: Active Solution Architects (Synced from Users) -->
+            <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+                <h2 class="text-lg font-bold text-slate-900 mb-1">Active Solution Architects</h2>
+                <p class="text-xs text-slate-500 mb-4">Synced automatically from users marked as Solution Architects above. Quick-edit specializations below.</p>
+
+                <div class="space-y-2">
+                    {% for sa in sas %}
+                        <form method="POST" action="/admin/sa/update/{{ sa.id }}" class="flex items-center justify-between gap-2 p-3 border border-slate-200 rounded-xl">
+                            <input type="text" name="name" value="{{ sa.name }}" readonly class="w-1/3 px-2.5 py-1.5 bg-slate-100 border border-slate-200 rounded text-sm font-medium text-slate-700">
+                            <input type="text" name="item" value="{{ sa.item }}" required class="flex-1 px-2.5 py-1.5 border border-slate-300 rounded text-sm text-slate-700">
+                            <button type="submit" class="px-3 py-1.5 bg-slate-100 hover:bg-indigo-50 text-indigo-700 font-semibold text-xs rounded border border-slate-300">Save</button>
+                        </form>
+                    {% endfor %}
+                </div>
+            </div>
+
+            <!-- Section 3: Approved Projects (PM Dropdown filtered by Project Manager Job Title) -->
+            <div class="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+                <h2 class="text-lg font-bold text-slate-900 mb-1">Approved Projects</h2>
+                <p class="text-xs text-slate-500 mb-4">Assign active projects to users holding a Project Manager job title.</p>
+
+                <form method="POST" action="/admin/project/add" class="grid grid-cols-1 sm:grid-cols-3 gap-2 mb-6 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                    <input type="text" name="project_name" placeholder="Project Name" required class="px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                    <select name="project_manager" required class="px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                        {% for pm in project_managers %}
+                            <option value="{{ pm.full_name }}">{{ pm.full_name }}</option>
+                        {% endfor %}
+                    </select>
+                    <button type="submit" class="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-sm rounded-lg py-2 transition">+ Add Project</button>
+                </form>
+
+                <div class="space-y-2">
+                    {% for p in projects %}
+                        <div class="flex items-center justify-between gap-2 p-3 border border-slate-200 rounded-xl">
+                            <form method="POST" action="/admin/project/update/{{ p.id }}" class="flex-1 grid grid-cols-2 gap-2">
+                                <input type="text" name="project_name" value="{{ p.project_name }}" required class="px-2.5 py-1.5 border border-slate-300 rounded text-sm font-medium">
+                                <div class="flex gap-2">
+                                    <select name="project_manager" class="w-full px-2.5 py-1.5 border border-slate-300 rounded text-sm text-slate-700">
+                                        {% for pm in project_managers %}
+                                            <option value="{{ pm.full_name }}" {% if pm.full_name == p.project_manager %}selected{% endif %}>
+                                                {{ pm.full_name }}
+                                            </option>
+                                        {% endfor %}
+                                        {% if p.project_manager not in project_managers|map(attribute='full_name')|list %}
+                                            <option value="{{ p.project_manager }}" selected>{{ p.project_manager }}</option>
+                                        {% endif %}
+                                    </select>
+                                    <button type="submit" class="px-2.5 py-1.5 bg-slate-100 hover:bg-indigo-50 text-indigo-700 font-semibold text-xs rounded border border-slate-300">Save</button>
+                                </div>
+                            </form>
+                            <form method="POST" action="/admin/project/delete/{{ p.id }}" onsubmit="return confirm('Delete this Project?');">
+                                <button type="submit" class="px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-600 font-semibold text-xs rounded border border-red-200">Delete</button>
+                            </form>
+                        </div>
+                    {% endfor %}
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit User Modal -->
+    <div id="userEditModal" class="hidden fixed inset-0 bg-slate-900/60 flex items-center justify-center p-4 z-50">
+        <div class="bg-white rounded-2xl max-w-lg w-full p-6 shadow-2xl">
+            <h3 class="text-lg font-bold text-slate-900 mb-4">Update Corporate User</h3>
+            <form id="userEditForm" method="POST" class="space-y-4">
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 uppercase mb-1">Full Name</label>
+                        <input type="text" id="edit_user_name" name="full_name" required class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 uppercase mb-1">Corporate Email</label>
+                        <input type="email" id="edit_user_email" name="email" required class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 uppercase mb-1">Job Title</label>
+                        <select id="edit_job_title_select" name="job_title_select" onchange="toggleCustomTitle('edit')" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                            {% for title in standard_titles %}
+                                <option value="{{ title }}">{{ title }}</option>
+                            {% endfor %}
+                            <option value="Other">Other (Enter Manually)...</option>
+                        </select>
+                        <input type="text" id="edit_job_title_custom" name="job_title_custom" placeholder="Enter custom job title"
+                               class="hidden mt-2 w-full px-3 py-2 border border-blue-300 rounded-lg text-sm">
+                    </div>
+                    <div>
+                        <label class="block text-xs font-semibold text-slate-600 uppercase mb-1">New Password (Optional)</label>
+                        <input type="text" name="password" placeholder="Leave blank to keep current" class="w-full px-3 py-2 border border-slate-300 rounded-lg text-sm">
+                    </div>
+                </div>
+
+                <div class="space-y-2 pt-1">
+                    <label class="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                        <input type="checkbox" id="edit_is_admin" name="is_admin" class="rounded text-indigo-600">
+                        <span>Grant Admin Privileges</span>
+                    </label>
+                    <label class="flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
+                        <input type="checkbox" id="edit_is_sa" name="is_sa" onchange="toggleSASpec('edit')" class="rounded text-blue-600">
+                        <span>Is a Solution Architect</span>
+                    </label>
+                </div>
+
+                <div id="edit_sa_spec_box" class="hidden bg-blue-50/80 border border-blue-200 p-3 rounded-lg">
+                    <label class="block text-xs font-bold text-blue-900 uppercase mb-1">Solution Architect Specialization / Item</label>
+                    <input type="text" id="edit_sa_specialization" name="sa_specialization" placeholder="e.g. Solution Architect - PP"
+                           class="w-full px-3 py-1.5 border border-blue-300 rounded-lg text-sm bg-white">
+                </div>
+
+                <div class="flex justify-end gap-2 pt-2">
+                    <button type="button" onclick="closeUserEditModal()" class="px-4 py-2 text-sm font-semibold text-slate-600 hover:bg-slate-100 rounded-lg">Cancel</button>
+                    <button type="submit" class="px-4 py-2 text-sm font-semibold bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg">Save Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        const standardTitles = Array.from(document.getElementById("add_job_title_select").options)
+            .map(opt => opt.value)
+            .filter(val => val !== "Other");
+
+        function toggleProfileMenu() {
+            document.getElementById("profileDropdown").classList.toggle("hidden");
+        }
+
+        function toggleCustomTitle(prefix) {
+            const selectEl = document.getElementById(`${prefix}_job_title_select`);
+            const customEl = document.getElementById(`${prefix}_job_title_custom`);
+            if (selectEl.value === "Other") {
+                customEl.classList.remove("hidden");
+                customEl.required = true;
+            } else {
+                customEl.classList.add("hidden");
+                customEl.required = false;
+            }
+        }
+
+        function toggleSASpec(prefix) {
+            const isChecked = document.getElementById(`${prefix}_is_sa`).checked;
+            const box = document.getElementById(`${prefix}_sa_spec_box`);
+            if (isChecked) {
+                box.classList.remove("hidden");
+            } else {
+                box.classList.add("hidden");
+            }
+        }
+
+        function openUserEditModal(id, name, email, jobTitle, saSpec, isAdmin, isSa) {
+            document.getElementById("userEditForm").action = `/admin/user/update/${id}`;
+            document.getElementById("edit_user_name").value = name;
+            document.getElementById("edit_user_email").value = email;
+
+            const titleSelect = document.getElementById("edit_job_title_select");
+            const titleCustom = document.getElementById("edit_job_title_custom");
+            if (standardTitles.includes(jobTitle)) {
+                titleSelect.value = jobTitle;
+                titleCustom.value = "";
+            } else {
+                titleSelect.value = "Other";
+                titleCustom.value = jobTitle;
+            }
+            toggleCustomTitle("edit");
+
+            document.getElementById("edit_is_admin").checked = (isAdmin === "1");
+            document.getElementById("edit_is_sa").checked = (isSa === "1");
+            document.getElementById("edit_sa_specialization").value = saSpec;
+            toggleSASpec("edit");
+
+            document.getElementById("userEditModal").classList.remove("hidden");
+        }
+
+        function closeUserEditModal() {
+            document.getElementById("userEditModal").classList.add("hidden");
+        }
+    </script>
+</body>
+</html>
