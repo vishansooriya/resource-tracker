@@ -1,14 +1,29 @@
 import calendar
 import csv
 import io
+import os
 import sqlite3
 from datetime import datetime, timedelta
 from functools import wraps
-from flask import Flask, render_template, request, redirect, url_for, flash, session, Response
+
+from dotenv import load_dotenv
+from flask import (
+    Flask,
+    Response,
+    flash,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+
+load_dotenv()
 
 app = Flask(__name__)
-app.secret_key = "enterprise_resource_tracker_sso_ready"
+app.secret_key = os.environ.get("SECRET_KEY", "enterprise_resource_tracker_sso_ready")
 DB_NAME = "resource_tracker.db"
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 TIME_SLOTS = [
     "08:00 AM", "08:30 AM", "09:00 AM", "09:30 AM",
@@ -30,10 +45,93 @@ STANDARD_JOB_TITLES = [
 
 VALID_LOG_PERIODS = ("daily", "weekly", "monthly", "cumulative")
 
+
+class UniqueConstraintError(Exception):
+    pass
+
+
+class DBConnection:
+    def __init__(self, raw_conn, is_postgres):
+        self._conn = raw_conn
+        self.is_postgres = is_postgres
+
+    def _adapt_sql(self, sql):
+        if not self.is_postgres:
+            return sql
+        return sql.replace("?", "%s").replace(
+            "INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY"
+        )
+
+    def _wrap_cursor(self, cur):
+        if not self.is_postgres:
+            return cur
+        orig_fetchone = cur.fetchone
+
+        def _fetchone():
+            row = orig_fetchone()
+            if row is None:
+                return None
+            if len(row) == 1:
+                return (next(iter(row.values())),)
+            return row
+
+        cur.fetchone = _fetchone
+        return cur
+
+    def execute(self, sql, params=()):
+        adapted = self._adapt_sql(sql)
+        try:
+            if self.is_postgres:
+                import psycopg2.extras
+                cur = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                cur.execute(adapted, params)
+                return self._wrap_cursor(cur)
+            return self._conn.execute(adapted, params)
+        except sqlite3.IntegrityError as exc:
+            raise UniqueConstraintError(str(exc)) from exc
+        except Exception as exc:
+            if self.is_postgres:
+                import psycopg2
+                if isinstance(exc, psycopg2.IntegrityError):
+                    self._conn.rollback()
+                    raise UniqueConstraintError(str(exc)) from exc
+            raise
+
+    def executemany(self, sql, seq_of_params):
+        adapted = self._adapt_sql(sql)
+        try:
+            if self.is_postgres:
+                import psycopg2.extras
+                cur = self._conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+                cur.executemany(adapted, seq_of_params)
+                return self._wrap_cursor(cur)
+            return self._conn.executemany(adapted, seq_of_params)
+        except sqlite3.IntegrityError as exc:
+            raise UniqueConstraintError(str(exc)) from exc
+        except Exception as exc:
+            if self.is_postgres:
+                import psycopg2
+                if isinstance(exc, psycopg2.IntegrityError):
+                    self._conn.rollback()
+                    raise UniqueConstraintError(str(exc)) from exc
+            raise
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+
 def get_db():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    return conn
+    if DATABASE_URL:
+        import psycopg2
+        raw_conn = psycopg2.connect(DATABASE_URL)
+        return DBConnection(raw_conn, is_postgres=True)
+    raw_conn = sqlite3.connect(DB_NAME)
+    raw_conn.row_factory = sqlite3.Row
+    return DBConnection(raw_conn, is_postgres=False)
+
 
 def init_db():
     conn = get_db()
@@ -80,6 +178,7 @@ def init_db():
             remarks TEXT
         )
     """)
+    conn.commit()
 
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         conn.executemany(
@@ -115,24 +214,40 @@ def init_db():
     conn.commit()
     conn.close()
 
+
 def sync_sa_record(conn, full_name, email, is_sa, sa_specialization, job_title):
     if is_sa:
         spec = sa_specialization.strip() if sa_specialization.strip() else job_title
-        existing = conn.execute("SELECT id FROM solution_architects WHERE email = ? OR name = ?", (email, full_name)).fetchone()
+        existing = conn.execute(
+            "SELECT id FROM solution_architects WHERE email = ? OR name = ?",
+            (email, full_name)
+        ).fetchone()
         if existing:
-            conn.execute("UPDATE solution_architects SET name = ?, email = ?, item = ? WHERE id = ?", (full_name, email, spec, existing["id"]))
+            conn.execute(
+                "UPDATE solution_architects SET name = ?, email = ?, item = ? WHERE id = ?",
+                (full_name, email, spec, existing["id"])
+            )
         else:
-            conn.execute("INSERT INTO solution_architects (name, email, item) VALUES (?, ?, ?)", (full_name, email, spec))
+            conn.execute(
+                "INSERT INTO solution_architects (name, email, item) VALUES (?, ?, ?)",
+                (full_name, email, spec)
+            )
     else:
-        conn.execute("DELETE FROM solution_architects WHERE email = ? OR name = ?", (email, full_name))
+        conn.execute(
+            "DELETE FROM solution_architects WHERE email = ? OR name = ?",
+            (email, full_name)
+        )
+
 
 def get_project_managers(conn):
     return conn.execute(
         "SELECT full_name, job_title FROM users WHERE LOWER(job_title) LIKE '%project manager%' ORDER BY full_name ASC"
     ).fetchall()
 
+
 def send_admin_notification(project_name, pm_name, requested_by):
     print(f"[EMAIL ALERT TO ADMINS] New Project '{project_name}' (PM: {pm_name}) requested by {requested_by}.")
+
 
 def time_to_minutes(time_str):
     parts = time_str.split(" ")
@@ -144,6 +259,7 @@ def time_to_minutes(time_str):
         hh = 0
     return hh * 60 + mm
 
+
 def can_view_booking_details(booking, user_name, is_admin, is_sa):
     if is_admin:
         return True
@@ -152,6 +268,7 @@ def can_view_booking_details(booking, user_name, is_admin, is_sa):
     if is_sa and booking["resource_name"] == user_name:
         return True
     return False
+
 
 def get_period_window(selected_date_str, period):
     try:
@@ -172,6 +289,7 @@ def get_period_window(selected_date_str, period):
         return month_start, month_end, anchor.strftime("%B %Y")
     return None, None, "All dates"
 
+
 def filter_logs_by_period(logs, selected_date_str, period):
     if period == "cumulative":
         return list(logs)
@@ -186,6 +304,7 @@ def filter_logs_by_period(logs, selected_date_str, period):
             filtered.append(row)
     return filtered
 
+
 def matches_dashboard_filters(row, selected_project, selected_sa):
     if selected_project and selected_project != "ALL" and row["project"] != selected_project:
         return False
@@ -193,14 +312,18 @@ def matches_dashboard_filters(row, selected_project, selected_sa):
         return False
     return True
 
+
 @app.context_processor
 def inject_globals():
     pending_count = 0
     if "user_id" in session and session.get("is_admin"):
         conn = get_db()
-        pending_count = conn.execute("SELECT COUNT(*) FROM projects WHERE status = 'Pending'").fetchone()[0]
-        conn.close()
+        try:
+            pending_count = conn.execute("SELECT COUNT(*) FROM projects WHERE status = 'Pending'").fetchone()[0]
+        finally:
+            conn.close()
     return dict(pending_project_count=pending_count)
+
 
 def login_required(f):
     @wraps(f)
@@ -209,6 +332,7 @@ def login_required(f):
             return redirect(url_for("home"))
         return f(*args, **kwargs)
     return decorated
+
 
 def admin_required(f):
     @wraps(f)
@@ -219,12 +343,14 @@ def admin_required(f):
         return f(*args, **kwargs)
     return decorated
 
+
 # ---------------- AUTH & ROLE SWITCHING ROUTES ----------------
 @app.route("/", methods=["GET"])
 def home():
     if "user_id" in session:
         return redirect(url_for("admin_dashboard") if session.get("active_mode") == "admin" else url_for("dashboard"))
     return render_template("login.html")
+
 
 @app.route("/login", methods=["POST"])
 def login():
@@ -233,11 +359,16 @@ def login():
     sso_mode = request.form.get("sso_mode", "")
 
     conn = get_db()
-    if sso_mode == "microsoft":
-        user = conn.execute("SELECT * FROM users WHERE email = 'vishan.s@company.com'").fetchone()
-    else:
-        user = conn.execute("SELECT * FROM users WHERE LOWER(email) = ? AND password = ?", (email, password)).fetchone()
-    conn.close()
+    try:
+        if sso_mode == "microsoft":
+            user = conn.execute("SELECT * FROM users WHERE email = 'vishan.s@company.com'").fetchone()
+        else:
+            user = conn.execute(
+                "SELECT * FROM users WHERE LOWER(email) = ? AND password = ?",
+                (email, password)
+            ).fetchone()
+    finally:
+        conn.close()
 
     if not user:
         flash("Invalid corporate email or password.", "error")
@@ -253,6 +384,7 @@ def login():
 
     return redirect(url_for("dashboard"))
 
+
 @app.route("/switch-mode/<mode>")
 @login_required
 def switch_mode(mode):
@@ -266,11 +398,13 @@ def switch_mode(mode):
         session["active_mode"] = "user"
         return redirect(url_for("dashboard"))
 
+
 @app.route("/logout")
 def logout():
     session.clear()
     flash("Signed out of your corporate session.", "success")
     return redirect(url_for("home"))
+
 
 # ---------------- EXECUTIVE HOME DASHBOARD ----------------
 @app.route("/dashboard")
@@ -291,15 +425,17 @@ def dashboard():
     is_sa = bool(session.get("is_sa"))
 
     conn = get_db()
-    sas = conn.execute("SELECT * FROM solution_architects ORDER BY name ASC").fetchall()
-    approved_projects = conn.execute("SELECT * FROM projects WHERE status = 'Approved' ORDER BY project_name ASC").fetchall()
-    managed_projects = conn.execute(
-        "SELECT * FROM projects WHERE project_manager = ? ORDER BY project_name ASC",
-        (user_name,)
-    ).fetchall()
-    all_logs = conn.execute("SELECT * FROM resource_log").fetchall()
-    day_logs = conn.execute("SELECT * FROM resource_log WHERE date = ?", (selected_date,)).fetchall()
-    conn.close()
+    try:
+        sas = conn.execute("SELECT * FROM solution_architects ORDER BY name ASC").fetchall()
+        approved_projects = conn.execute("SELECT * FROM projects WHERE status = 'Approved' ORDER BY project_name ASC").fetchall()
+        managed_projects = conn.execute(
+            "SELECT * FROM projects WHERE project_manager = ? ORDER BY project_name ASC",
+            (user_name,)
+        ).fetchall()
+        all_logs = conn.execute("SELECT * FROM resource_log").fetchall()
+        day_logs = conn.execute("SELECT * FROM resource_log WHERE date = ?", (selected_date,)).fetchall()
+    finally:
+        conn.close()
 
     valid_sa_names = {sa["name"] for sa in sas}
     if selected_sa != "ALL" and selected_sa not in valid_sa_names:
@@ -386,6 +522,7 @@ def dashboard():
         pm_total_hours=pm_total_hours
     )
 
+
 # ---------------- TRACKER & ARCHITECT SCHEDULE ROUTES ----------------
 @app.route("/tracker", methods=["GET", "POST"])
 @login_required
@@ -396,86 +533,86 @@ def tracker():
     is_sa = bool(session.get("is_sa"))
 
     conn = get_db()
-    master_sa = conn.execute("SELECT * FROM solution_architects ORDER BY name ASC").fetchall()
-    approved_projects = conn.execute("SELECT * FROM projects WHERE status = 'Approved' ORDER BY project_name ASC").fetchall()
-    project_managers = get_project_managers(conn)
+    try:
+        master_sa = conn.execute("SELECT * FROM solution_architects ORDER BY name ASC").fetchall()
+        approved_projects = conn.execute("SELECT * FROM projects WHERE status = 'Approved' ORDER BY project_name ASC").fetchall()
+        project_managers = get_project_managers(conn)
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
-    view_tab = request.args.get("tab", "allocate")
-    default_sa = user_name if is_sa else (master_sa[0]["name"] if master_sa else "")
-    selected_date = request.args.get("date", today_str)
-    selected_sa = request.args.get("sa", default_sa)
+        today_str = datetime.now().strftime("%Y-%m-%d")
+        view_tab = request.args.get("tab", "allocate")
+        default_sa = user_name if is_sa else (master_sa[0]["name"] if master_sa else "")
+        selected_date = request.args.get("date", today_str)
+        selected_sa = request.args.get("sa", default_sa)
 
-    if request.method == "POST":
-        date = request.form["date"]
-        resource_name = request.form["resource_name"]
-        project = request.form["project"]
-        start_time = request.form["start_time"]
-        end_time = request.form["end_time"]
-        remarks = request.form.get("remarks", "").strip()
-        requestor = user_name
+        if request.method == "POST":
+            date = request.form["date"]
+            resource_name = request.form["resource_name"]
+            project = request.form["project"]
+            start_time = request.form["start_time"]
+            end_time = request.form["end_time"]
+            remarks = request.form.get("remarks", "").strip()
+            requestor = user_name
 
-        sa_row = conn.execute("SELECT item FROM solution_architects WHERE name = ?", (resource_name,)).fetchone()
-        proj_row = conn.execute("SELECT project_manager FROM projects WHERE project_name = ? AND status = 'Approved'", (project,)).fetchone()
+            sa_row = conn.execute("SELECT item FROM solution_architects WHERE name = ?", (resource_name,)).fetchone()
+            proj_row = conn.execute(
+                "SELECT project_manager FROM projects WHERE project_name = ? AND status = 'Approved'",
+                (project,)
+            ).fetchone()
 
-        if not proj_row:
-            conn.close()
-            flash("Error: Selected project is not approved.", "error")
-            return redirect(url_for("tracker", date=date, sa=resource_name))
-
-        item = sa_row["item"] if sa_row else ""
-        pm = proj_row["project_manager"]
-
-        start_min = time_to_minutes(start_time)
-        end_min = time_to_minutes(end_time)
-
-        if end_min <= start_min:
-            conn.close()
-            flash("Error: End Time must be later than Start Time.", "error")
-            return redirect(url_for("tracker", date=date, sa=resource_name))
-
-        existing = conn.execute(
-            "SELECT * FROM resource_log WHERE date = ? AND resource_name = ?",
-            (date, resource_name)
-        ).fetchall()
-
-        for row in existing:
-            if start_min < time_to_minutes(row["end_time"]) and end_min > time_to_minutes(row["start_time"]):
-                conn.close()
-                flash(f"Blocked: {resource_name} is already booked ({row['start_time']} - {row['end_time']}) on {date}!", "error")
+            if not proj_row:
+                flash("Error: Selected project is not approved.", "error")
                 return redirect(url_for("tracker", date=date, sa=resource_name))
 
-        conn.execute("""
-            INSERT INTO resource_log (date, resource_name, item, project, project_manager, requestor, start_time, end_time, remarks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (date, resource_name, item, project, pm, requestor, start_time, end_time, remarks))
-        conn.commit()
-        conn.close()
-        flash("Allocation saved successfully!", "success")
-        return redirect(url_for("tracker", date=date, sa=resource_name))
+            item = sa_row["item"] if sa_row else ""
+            pm = proj_row["project_manager"]
 
-    all_slot_bookings = conn.execute(
-        "SELECT * FROM resource_log WHERE date = ? AND resource_name = ?",
-        (selected_date, selected_sa)
-    ).fetchall()
+            start_min = time_to_minutes(start_time)
+            end_min = time_to_minutes(end_time)
 
-    visible_bookings = [b for b in all_slot_bookings if can_view_booking_details(b, user_name, is_admin, is_sa)]
+            if end_min <= start_min:
+                flash("Error: End Time must be later than Start Time.", "error")
+                return redirect(url_for("tracker", date=date, sa=resource_name))
 
-    my_allocations = []
-    if is_sa:
-        raw_my = conn.execute(
-            "SELECT * FROM resource_log WHERE resource_name = ? ORDER BY date ASC",
-            (user_name,)
+            existing = conn.execute(
+                "SELECT * FROM resource_log WHERE date = ? AND resource_name = ?",
+                (date, resource_name)
+            ).fetchall()
+
+            for row in existing:
+                if start_min < time_to_minutes(row["end_time"]) and end_min > time_to_minutes(row["start_time"]):
+                    flash(f"Blocked: {resource_name} is already booked ({row['start_time']} - {row['end_time']}) on {date}!", "error")
+                    return redirect(url_for("tracker", date=date, sa=resource_name))
+
+            conn.execute("""
+                INSERT INTO resource_log (date, resource_name, item, project, project_manager, requestor, start_time, end_time, remarks)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (date, resource_name, item, project, pm, requestor, start_time, end_time, remarks))
+            conn.commit()
+            flash("Allocation saved successfully!", "success")
+            return redirect(url_for("tracker", date=date, sa=resource_name))
+
+        all_slot_bookings = conn.execute(
+            "SELECT * FROM resource_log WHERE date = ? AND resource_name = ?",
+            (selected_date, selected_sa)
         ).fetchall()
-        my_allocations = sorted(raw_my, key=lambda b: (b["date"], time_to_minutes(b["start_time"])))
 
-    pm_allocations = sorted(
-        conn.execute("SELECT * FROM resource_log WHERE project_manager = ?", (user_name,)).fetchall(),
-        key=lambda b: (b["date"], time_to_minutes(b["start_time"])),
-        reverse=True
-    )
+        visible_bookings = [b for b in all_slot_bookings if can_view_booking_details(b, user_name, is_admin, is_sa)]
 
-    conn.close()
+        my_allocations = []
+        if is_sa:
+            raw_my = conn.execute(
+                "SELECT * FROM resource_log WHERE resource_name = ? ORDER BY date ASC",
+                (user_name,)
+            ).fetchall()
+            my_allocations = sorted(raw_my, key=lambda b: (b["date"], time_to_minutes(b["start_time"])))
+
+        pm_allocations = sorted(
+            conn.execute("SELECT * FROM resource_log WHERE project_manager = ?", (user_name,)).fetchall(),
+            key=lambda b: (b["date"], time_to_minutes(b["start_time"])),
+            reverse=True
+        )
+    finally:
+        conn.close()
 
     bookings_sorted = sorted(visible_bookings, key=lambda b: time_to_minutes(b["start_time"]))
     all_slot_sorted = sorted(all_slot_bookings, key=lambda b: time_to_minutes(b["start_time"]))
@@ -511,6 +648,7 @@ def tracker():
         pm_allocations=pm_allocations
     )
 
+
 @app.route("/projects/request", methods=["POST"])
 @login_required
 def request_project():
@@ -531,82 +669,91 @@ def request_project():
             flash(f"Project '{project_name}' submitted for Admin approval. Admins have been notified.", "success")
         else:
             flash(f"Project '{project_name}' added and approved.", "success")
-    except sqlite3.IntegrityError:
+    except UniqueConstraintError:
         flash(f"Error: Project '{project_name}' already exists or is pending approval.", "error")
     finally:
         conn.close()
     return redirect(url_for("tracker"))
 
+
 @app.route("/update/<int:booking_id>", methods=["POST"])
 @login_required
 def update_booking(booking_id):
     conn = get_db()
-    booking = conn.execute("SELECT * FROM resource_log WHERE id = ?", (booking_id,)).fetchone()
-    if not booking:
-        conn.close()
-        return redirect(url_for("tracker"))
+    try:
+        booking = conn.execute("SELECT * FROM resource_log WHERE id = ?", (booking_id,)).fetchone()
+        if not booking:
+            return redirect(url_for("tracker"))
 
-    if not session.get("is_admin") and booking["requestor"] != session.get("full_name") and booking["project_manager"] != session.get("full_name"):
-        conn.close()
-        flash("Permission denied: You can only edit allocations for your projects or requests.", "error")
-        return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
-
-    project = request.form["project"]
-    start_time = request.form["start_time"]
-    end_time = request.form["end_time"]
-    remarks = request.form.get("remarks", "").strip()
-
-    proj_row = conn.execute("SELECT project_manager FROM projects WHERE project_name = ?", (project,)).fetchone()
-    pm = proj_row["project_manager"] if proj_row else booking["project_manager"]
-
-    start_min = time_to_minutes(start_time)
-    end_min = time_to_minutes(end_time)
-
-    if end_min <= start_min:
-        conn.close()
-        flash("Error: End Time must be later than Start Time.", "error")
-        return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
-
-    existing = conn.execute(
-        "SELECT * FROM resource_log WHERE date = ? AND resource_name = ? AND id != ?",
-        (booking["date"], booking["resource_name"], booking_id)
-    ).fetchall()
-
-    for row in existing:
-        if start_min < time_to_minutes(row["end_time"]) and end_min > time_to_minutes(row["start_time"]):
-            conn.close()
-            flash(f"Update blocked: Overlaps with {row['start_time']} - {row['end_time']}.", "error")
+        if (
+            not session.get("is_admin")
+            and booking["requestor"] != session.get("full_name")
+            and booking["project_manager"] != session.get("full_name")
+        ):
+            flash("Permission denied: You can only edit allocations for your projects or requests.", "error")
             return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
 
-    conn.execute("""
-        UPDATE resource_log
-        SET project = ?, project_manager = ?, start_time = ?, end_time = ?, remarks = ?
-        WHERE id = ?
-    """, (project, pm, start_time, end_time, remarks, booking_id))
-    conn.commit()
-    conn.close()
-    flash("Allocation updated successfully!", "success")
-    return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
+        project = request.form["project"]
+        start_time = request.form["start_time"]
+        end_time = request.form["end_time"]
+        remarks = request.form.get("remarks", "").strip()
+
+        proj_row = conn.execute("SELECT project_manager FROM projects WHERE project_name = ?", (project,)).fetchone()
+        pm = proj_row["project_manager"] if proj_row else booking["project_manager"]
+
+        start_min = time_to_minutes(start_time)
+        end_min = time_to_minutes(end_time)
+
+        if end_min <= start_min:
+            flash("Error: End Time must be later than Start Time.", "error")
+            return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
+
+        existing = conn.execute(
+            "SELECT * FROM resource_log WHERE date = ? AND resource_name = ? AND id != ?",
+            (booking["date"], booking["resource_name"], booking_id)
+        ).fetchall()
+
+        for row in existing:
+            if start_min < time_to_minutes(row["end_time"]) and end_min > time_to_minutes(row["start_time"]):
+                flash(f"Update blocked: Overlaps with {row['start_time']} - {row['end_time']}.", "error")
+                return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
+
+        conn.execute("""
+            UPDATE resource_log
+            SET project = ?, project_manager = ?, start_time = ?, end_time = ?, remarks = ?
+            WHERE id = ?
+        """, (project, pm, start_time, end_time, remarks, booking_id))
+        conn.commit()
+        flash("Allocation updated successfully!", "success")
+        return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
+    finally:
+        conn.close()
+
 
 @app.route("/delete/<int:booking_id>", methods=["POST"])
 @login_required
 def delete_booking(booking_id):
     conn = get_db()
-    booking = conn.execute("SELECT * FROM resource_log WHERE id = ?", (booking_id,)).fetchone()
-    if not booking:
-        conn.close()
-        return redirect(url_for("tracker"))
+    try:
+        booking = conn.execute("SELECT * FROM resource_log WHERE id = ?", (booking_id,)).fetchone()
+        if not booking:
+            return redirect(url_for("tracker"))
 
-    if not session.get("is_admin") and booking["requestor"] != session.get("full_name") and booking["project_manager"] != session.get("full_name"):
-        conn.close()
-        flash("Permission denied: You can only remove allocations for your projects or requests.", "error")
+        if (
+            not session.get("is_admin")
+            and booking["requestor"] != session.get("full_name")
+            and booking["project_manager"] != session.get("full_name")
+        ):
+            flash("Permission denied: You can only remove allocations for your projects or requests.", "error")
+            return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
+
+        conn.execute("DELETE FROM resource_log WHERE id = ?", (booking_id,))
+        conn.commit()
+        flash("Allocation removed.", "success")
         return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
+    finally:
+        conn.close()
 
-    conn.execute("DELETE FROM resource_log WHERE id = ?", (booking_id,))
-    conn.commit()
-    conn.close()
-    flash("Allocation removed.", "success")
-    return redirect(url_for("tracker", date=booking["date"], sa=booking["resource_name"]))
 
 @app.route("/export")
 @login_required
@@ -616,8 +763,10 @@ def export_csv():
     is_sa = bool(session.get("is_sa"))
 
     conn = get_db()
-    rows = conn.execute("SELECT * FROM resource_log ORDER BY date DESC, start_time ASC").fetchall()
-    conn.close()
+    try:
+        rows = conn.execute("SELECT * FROM resource_log ORDER BY date DESC, start_time ASC").fetchall()
+    finally:
+        conn.close()
 
     visible_rows = [r for r in rows if can_view_booking_details(r, user_name, is_admin, is_sa)]
 
@@ -625,13 +774,17 @@ def export_csv():
     writer = csv.writer(output)
     writer.writerow(["ID", "Date", "ResourceName", "Item", "Project", "ProjectManager", "Requestor", "StartTime", "EndTime", "Remarks"])
     for r in visible_rows:
-        writer.writerow([r["id"], r["date"], r["resource_name"], r["item"], r["project"], r["project_manager"], r["requestor"], r["start_time"], r["end_time"], r["remarks"]])
+        writer.writerow([
+            r["id"], r["date"], r["resource_name"], r["item"], r["project"],
+            r["project_manager"], r["requestor"], r["start_time"], r["end_time"], r["remarks"]
+        ])
 
     return Response(
         output.getvalue(),
         mimetype="text/csv",
         headers={"Content-Disposition": "attachment;filename=Resource_Allocations.csv"}
     )
+
 
 # ---------------- ADMIN PORTAL ROUTES ----------------
 @app.route("/admin")
@@ -640,12 +793,15 @@ def export_csv():
 def admin_dashboard():
     session["active_mode"] = "admin"
     conn = get_db()
-    sas = conn.execute("SELECT * FROM solution_architects ORDER BY name ASC").fetchall()
-    pending_projects = conn.execute("SELECT * FROM projects WHERE status = 'Pending' ORDER BY id DESC").fetchall()
-    approved_projects = conn.execute("SELECT * FROM projects WHERE status = 'Approved' ORDER BY project_name ASC").fetchall()
-    users = conn.execute("SELECT * FROM users ORDER BY is_admin DESC, full_name ASC").fetchall()
-    project_managers = get_project_managers(conn)
-    conn.close()
+    try:
+        sas = conn.execute("SELECT * FROM solution_architects ORDER BY name ASC").fetchall()
+        pending_projects = conn.execute("SELECT * FROM projects WHERE status = 'Pending' ORDER BY id DESC").fetchall()
+        approved_projects = conn.execute("SELECT * FROM projects WHERE status = 'Approved' ORDER BY project_name ASC").fetchall()
+        users = conn.execute("SELECT * FROM users ORDER BY is_admin DESC, full_name ASC").fetchall()
+        project_managers = get_project_managers(conn)
+    finally:
+        conn.close()
+
     return render_template(
         "admin.html",
         sas=sas,
@@ -656,27 +812,34 @@ def admin_dashboard():
         standard_titles=STANDARD_JOB_TITLES
     )
 
+
 @app.route("/admin/project/approve/<int:proj_id>", methods=["POST"])
 @login_required
 @admin_required
 def approve_project(proj_id):
     conn = get_db()
-    conn.execute("UPDATE projects SET status = 'Approved' WHERE id = ?", (proj_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("UPDATE projects SET status = 'Approved' WHERE id = ?", (proj_id,))
+        conn.commit()
+    finally:
+        conn.close()
     flash("Project approved and is now live for all users.", "success")
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/project/reject/<int:proj_id>", methods=["POST"])
 @login_required
 @admin_required
 def reject_project(proj_id):
     conn = get_db()
-    conn.execute("DELETE FROM projects WHERE id = ?", (proj_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("DELETE FROM projects WHERE id = ?", (proj_id,))
+        conn.commit()
+    finally:
+        conn.close()
     flash("Project request rejected and removed.", "success")
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/sa/update/<int:sa_id>", methods=["POST"])
 @login_required
@@ -685,14 +848,17 @@ def update_sa(sa_id):
     name = request.form["name"].strip()
     item = request.form["item"].strip()
     conn = get_db()
-    sa = conn.execute("SELECT email FROM solution_architects WHERE id = ?", (sa_id,)).fetchone()
-    conn.execute("UPDATE solution_architects SET name = ?, item = ? WHERE id = ?", (name, item, sa_id))
-    if sa and sa["email"]:
-        conn.execute("UPDATE users SET sa_specialization = ? WHERE email = ?", (item, sa["email"]))
-    conn.commit()
-    conn.close()
+    try:
+        sa = conn.execute("SELECT email FROM solution_architects WHERE id = ?", (sa_id,)).fetchone()
+        conn.execute("UPDATE solution_architects SET name = ?, item = ? WHERE id = ?", (name, item, sa_id))
+        if sa and sa["email"]:
+            conn.execute("UPDATE users SET sa_specialization = ? WHERE email = ?", (item, sa["email"]))
+        conn.commit()
+    finally:
+        conn.close()
     flash("Solution Architect specialization updated.", "success")
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/project/add", methods=["POST"])
 @login_required
@@ -708,11 +874,12 @@ def add_project():
         )
         conn.commit()
         flash(f"Project '{project_name}' added.", "success")
-    except sqlite3.IntegrityError:
+    except UniqueConstraintError:
         flash(f"Error: Project '{project_name}' already exists.", "error")
     finally:
         conn.close()
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/project/update/<int:proj_id>", methods=["POST"])
 @login_required
@@ -721,22 +888,31 @@ def update_project(proj_id):
     project_name = request.form["project_name"].strip()
     project_manager = request.form["project_manager"].strip()
     conn = get_db()
-    conn.execute("UPDATE projects SET project_name = ?, project_manager = ? WHERE id = ?", (project_name, project_manager, proj_id))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute(
+            "UPDATE projects SET project_name = ?, project_manager = ? WHERE id = ?",
+            (project_name, project_manager, proj_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
     flash("Project updated.", "success")
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/project/delete/<int:proj_id>", methods=["POST"])
 @login_required
 @admin_required
 def delete_project(proj_id):
     conn = get_db()
-    conn.execute("DELETE FROM projects WHERE id = ?", (proj_id,))
-    conn.commit()
-    conn.close()
+    try:
+        conn.execute("DELETE FROM projects WHERE id = ?", (proj_id,))
+        conn.commit()
+    finally:
+        conn.close()
     flash("Project removed.", "success")
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/user/add", methods=["POST"])
 @login_required
@@ -763,11 +939,12 @@ def add_user():
         sync_sa_record(conn, full_name, email, is_sa, sa_specialization, job_title)
         conn.commit()
         flash(f"Corporate user '{full_name}' ({job_title}) created.", "success")
-    except sqlite3.IntegrityError:
+    except UniqueConstraintError:
         flash(f"Error: Email '{email}' already exists.", "error")
     finally:
         conn.close()
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/user/update/<int:user_id>", methods=["POST"])
 @login_required
@@ -803,11 +980,12 @@ def update_user(user_id):
         sync_sa_record(conn, full_name, email, is_sa, sa_specialization, job_title)
         conn.commit()
         flash(f"User '{full_name}' updated successfully.", "success")
-    except sqlite3.IntegrityError:
+    except UniqueConstraintError:
         flash(f"Error: Email '{email}' is already used by another user.", "error")
     finally:
         conn.close()
     return redirect(url_for("admin_dashboard"))
+
 
 @app.route("/admin/user/delete/<int:user_id>", methods=["POST"])
 @login_required
@@ -818,15 +996,19 @@ def delete_user(user_id):
         return redirect(url_for("admin_dashboard"))
 
     conn = get_db()
-    user = conn.execute("SELECT full_name, email FROM users WHERE id = ?", (user_id,)).fetchone()
-    if user:
-        conn.execute("DELETE FROM solution_architects WHERE email = ? OR name = ?", (user["email"], user["full_name"]))
-        conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
-        conn.commit()
-        flash(f"User '{user['full_name']}' removed.", "success")
-    conn.close()
+    try:
+        user = conn.execute("SELECT full_name, email FROM users WHERE id = ?", (user_id,)).fetchone()
+        if user:
+            conn.execute("DELETE FROM solution_architects WHERE email = ? OR name = ?", (user["email"], user["full_name"]))
+            conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            conn.commit()
+            flash(f"User '{user['full_name']}' removed.", "success")
+    finally:
+        conn.close()
     return redirect(url_for("admin_dashboard"))
 
+
+init_db()
+
 if __name__ == "__main__":
-    init_db()
     app.run(debug=True)
